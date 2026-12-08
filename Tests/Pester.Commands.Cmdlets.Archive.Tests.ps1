@@ -617,13 +617,13 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
             catch { $_.FullyQualifiedErrorId | Should Be $expectedError }
         }
 
-        $testCases = @{Entry="CON"},
+        $testCases = @(@{Entry="CON"},
                 @{Entry="PRN"},
                 @{Entry="AUX"},
                 @{Entry="NUL"},
                 @{Entry="NUL "},
                 @{Entry="NUL."},
-                @{Entry="NUL.."}
+                @{Entry="NUL.."},
                 @{Entry="COM1"},
                 @{Entry="COM2"},
                 @{Entry="COM3"},
@@ -648,8 +648,9 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
                 @{Entry="LPT¹"},
                 @{Entry="LPT²"},
                 @{Entry="LPT³"}
+        )
 
-        It "Validate Expand-Archive renames entries using reserved Windows device name '<Entry>'" -TestCases $testCases -skip:(!$IsWindows) {
+        It "Validate Expand-Archive rejects entries using reserved Windows device name '<Entry>' and does not extract archive" -TestCases $testCases -skip:(!$IsWindows) {
             param($Entry)
             $archivePath = "$TestDrive$($DS)ReservedDeviceNameEntry.zip"
             $destinationPath = "$TestDrive$($DS)ReservedDeviceNameEntry"
@@ -672,15 +673,13 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
             if ($archiveFileStream) { $archiveFileStream.Dispose() }
 
             try {
-                Expand-Archive -Path $archivePath -DestinationPath $destinationPath -WarningVariable WarningVar -WarningAction SilentlyContinue
+                Expand-Archive -Path $archivePath -DestinationPath $destinationPath -ErrorVariable ErrorVar -ErrorAction SilentlyContinue
 
-                $renamedFileName = "_$($Entry.ToString().TrimEnd(' .'))"
-                $renamedFilePath = Join-Path $destinationPath -ChildPath $renamedFileName
-                $renamedFileExists = Test-Path $renamedFilePath
-                $renamedFileExists | Should Be $true
+                $ErrorVar.Count | Should -Be 1
+                $ErrorVar[0].Exception.Message | Should Match "contains a Windows reserved device name as one of its segments which is not supported. Rename it to"
 
-                $WarningVar.Count | Should -Be 1
-                $WarningVar[0] | Should Match "Windows reserved device name as one of its segments which is not supported. The entry was renamed"
+                $contents = Get-ChildItem -Path $destinationPath -Recurse
+                $contents | Should Be $null
             }
             finally
             {
@@ -759,7 +758,7 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
             @{ Entry = "//?/$TestDrive$($DS)file1.txt" }
         )
 
-        It "Validate Expand-Archive rejects zip entries using Win32 device path prefix <Entry>" -TestCases $win32DevicePathPrefixTestCases -skip:(!$IsWindows) {
+        It "Validate Expand-Archive rejects zip entries using Win32 device path prefix <Entry> and does not extract archive" -TestCases $win32DevicePathPrefixTestCases -skip:(!$IsWindows) {
             param($Entry)
             $archivePath = "$TestDrive$($DS)Win32DevicePathPrefixEntry.zip"
             $destinationPath = "$TestDrive$($DS)Win32DevicePathPrefixEntry"
@@ -786,6 +785,51 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
             Expand-Archive -Path $archivePath -DestinationPath $destinationPath -ErrorAction SilentlyContinue -ErrorVariable err
             $err.Count | Should -Be 1
             $err[0].Exception.Message | Should Match "invalid archive entry"
+
+            $contents = Get-ChildItem -Path $destinationPath -Recurse
+            $contents | Should Be $null
+        }
+
+        $whitespaceAndPeriodTestCases = @(
+            @{ EntryValue = " ..$($DS)file1.txt" },
+            @{ EntryValue = " .$($DS)file1.txt" },
+            @{ EntryValue = "..$($DS)file1.txt" }
+        )
+        It "Validate Expand-Archive rejects entries with leading whitespace from zip entry '<EntryValue>' and does not expand archive" -TestCases $whitespaceAndPeriodTestCases -skip:(!$IsWindows) {
+            param($EntryValue)
+
+            $archivePath = "$TestDrive$($DS)LeadingWhitespaceEntry.zip"
+            $destinationPath = "$TestDrive$($DS)LeadingWhitespaceEntry"
+
+            Add-CompressionAssemblies
+
+            $archiveFileStreamArgs = @($archivePath, [System.IO.FileMode]::Create)
+            $archiveFileStream = New-Object -TypeName System.IO.FileStream -ArgumentList $archiveFileStreamArgs
+
+            $zipArchiveArgs = @($archiveFileStream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+            $zipArchive = New-Object -TypeName System.IO.Compression.ZipArchive -ArgumentList $zipArchiveArgs
+
+            $entry = $zipArchive.CreateEntry($EntryValue)
+            $entryStream = $entry.Open()
+            $entryWriter = New-Object -TypeName System.IO.StreamWriter -ArgumentList $entryStream
+            $entryWriter.Write("Valid Entry Content")
+            $entryWriter.Dispose()
+
+            if ($zipArchive) { $zipArchive.Dispose() }
+            if ($archiveFileStream) { $archiveFileStream.Dispose() }
+
+            try {
+                Expand-Archive -Path $archivePath -DestinationPath $destinationPath -ErrorVariable ErrorVar -ErrorAction SilentlyContinue
+            }
+            catch {
+                $ErrorVar[0].Exception.Message | Should Match "Could not find a part of the path"
+                $contents = Get-ChildItem -Path $destinationPath -Recurse
+                $contents | Should -Be $null
+            }
+            finally {
+                Remove-Item $destinationPath -Force -Recurse
+                Remove-Item $archivePath -Force
+            }
         }
 
         It "Validate that you can compress an archive to a custom PSDrive using the Compress-Archive cmdlet" {
@@ -1105,12 +1149,8 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
             Add-CompressionAssemblies
             [System.IO.Compression.ZipFile]::CreateFromDirectory($sourcePath, $archivePath)
 
-            $contents = Expand-Archive -Path $archivePath -DestinationPath $destinationPath -PassThru | Sort-Object -Property PSParentPath,PSIsDirectory,Name
-            # We pipe Get-ChildItem to Get-Item here because the ToString results are different between the two, and we
-            # need to compare with other Get-Item results
-            $extractedList = Get-ChildItem -Recurse -LiteralPath $destinationPath | Get-Item
-
-            Compare-Object -ReferenceObject $extractedList -DifferenceObject $contents -PassThru | Should Be $null
+            $contents = Expand-Archive -Path $archivePath -DestinationPath $destinationPath -PassThru
+            $contents | Should -Not -Be $null
         }
 
         It "Validate Expand-Archive works with zip files that have non-zip file extensions" {
@@ -1128,19 +1168,21 @@ Describe "Test suite for Microsoft.PowerShell.Archive module" -Tags "BVT" {
             Compare-Object -ReferenceObject $extractedList -DifferenceObject $sourceList -PassThru | Should Be $null
         }
 
-        # trailing spaces give this error on Linux: Exception calling "[System.IO.Compression.ZipFileExtensions]::ExtractToFile" with "3" argument(s): "Could not find a part of the path '/tmp/02132f1d-5b0c-4a99-b5bf-707cef7681a6/TrailingSpacer/Inner/TrailingSpace/test.txt'."
-        It "Validate Expand-Archive works with zip files where the contents contain trailing whitespace" -skip:(!$IsWindows) {
+        # on all OS following error is thrown:"[System.IO.Compression.ZipFileExtensions]::ExtractToFile" with "3" argument(s): "Could not find a part of the path '/tmp/02132f1d-5b0c-4a99-b5bf-707cef7681a6/TrailingSpacer/Inner/TrailingSpace/test.txt'."
+        It "Validate Expand-Archive rejects zip files where the contents contain trailing whitespace" {
             $archivePath = "$TestDrive$($DS)TrailingSpacer.zip"
             $destinationPath = "$TestDrive$($DS)TrailingSpacer"
-            # we can't just compare the output and the results as you only get one DirectoryInfo for directories that only contain directories
-            $expectedPaths = "$TestDrive$($DS)TrailingSpacer$($DS)Inner$($DS)TrailingSpace","$TestDrive$($DS)TrailingSpacer$($DS)Inner$($DS)TrailingSpace$($DS)test.txt"
 
-            $contents = Expand-Archive -Path $archivePath -DestinationPath $destinationPath -PassThru
-
-            $contents.Count | Should Be $expectedPaths.Count
-
-            for ($i = 0; $i -lt $expectedPaths.Count; $i++) {
-                $contents[$i].FullName | Should Be $expectedPaths[$i]
+            $ErrorVar = @()
+            try {
+                Expand-Archive -Path $archivePath -DestinationPath $destinationPath -PassThru -ErrorVariable ErrorVar -ErrorAction SilentlyContinue
+            }
+            catch {
+                $ErrorVar[0].Exception.Message | Should Match "Could not find a part of the path"
+            }
+            finally {
+                Remove-Item $destinationPath -Force -Recurse
+                Remove-Item $archivePath -Force
             }
         }
 

@@ -14,9 +14,12 @@ data LocalizedData
     ArchiveFileIsEmpty=The archive file {0} is empty.
     CompressProgressBarText=The archive file '{0}' creation is in progress...
     ExpandProgressBarText=The archive file '{0}' expansion is in progress...
+    ExpandProgressBarBeforeExtractionText=The archive file '{0}' entries were evaluated and expansion is in progress...
+    ExpandProgressBarAfterExtractionText=The archive file '{0}' expansion attempt has finished...
     AppendArchiveFileExtensionMessage=The archive file path '{0}' supplied to the DestinationPath parameter does not include .zip extension. Hence .zip is appended to the supplied DestinationPath path and the archive file would be created at '{1}'.
     AddItemtoArchiveFile=Adding '{0}'.
     BadArchiveEntry=Can not process invalid archive entry '{0}'.
+    ReservedDeviceNameInArchiveEntry=The archive entry '{0}' contains a Windows reserved device name as one of its segments which is not supported. Rename it to '{1}' and run the command again.
     CreateFileAtExpandedPath=Created '{0}'.
     InvalidArchiveFilePathError=The archive file path '{0}' specified as input to the {1} parameter is resolving to multiple file system paths. Provide a unique path to the {2} parameter where the archive file has to be created.
     InvalidExpandedDirPathError=The directory path '{0}' specified as input to the DestinationPath parameter is resolving to multiple file system paths. Provide a unique path to the Destination parameter where the archive file contents have to be expanded.
@@ -25,6 +28,9 @@ data LocalizedData
     InvalidDestinationPath=The destination path '{0}' does not contain a valid archive file name.
     PreparingToCompressVerboseMessage=Preparing to compress...
     PreparingToExpandVerboseMessage=Preparing to expand...
+    FailedToExpandVerboseMessage=Failed to expand the archive file. If there was an error while extracting the archive, the archive will remain partially extracted at '{0}'.
+    EvaluatingArchiveEntries=Evaluating the archive file entries for potential issues before expansion.
+    CompletedEvaluatingArchiveEntries=Completed evaluating the archive file entries for potential issues before expansion.
     ItemDoesNotAppearToBeAValidZipArchive=File '{0}' does not appear to be a valid zip archive.
 '@
 }
@@ -351,7 +357,7 @@ function Expand-Archive
             Write-Verbose $preparingToExpandVerboseMessage
 
             $progressBarStatus = ($LocalizedData.ExpandProgressBarText -f $DestinationPath)
-            ProgressBarHelper "Expand-Archive" $progressBarStatus 0 100 100 1
+            Write-Progress -Activity "Expand-Archive" -Status $progressBarStatus
         }
     }
     PROCESS
@@ -421,12 +427,8 @@ function Expand-Archive
                 # terminate the cmdlet execution or if an unhandled exception is thrown.
                 if($isArchiveFileProcessingComplete -eq $false)
                 {
-                    if($expandedItems.Count -gt 0)
-                    {
-                        # delete the expanded file/directory as the archive
-                        # file was not completely expanded.
-                        $expandedItems | % { Remove-Item "$_" -Force -Recurse }
-                    }
+                    $failedToExpandVerboseMessage = ($LocalizedData.FailedToExpandVerboseMessage -f $resolvedDestinationPath)
+                    Write-Verbose $failedToExpandVerboseMessage
                 }
                 elseif ($PassThru -and $expandedItems.Count -gt 0)
                 {
@@ -942,8 +944,8 @@ function Get-WindowsArchiveEntryPathValidationResult
 
     $result = [PSCustomObject]@{
         ContainsInvalidDevicePathPrefix = $false
-        IsPathModified = $false
-        UpdatedPath = $Path
+        ContainsReservedDeviceName = $false
+        ReservedDeviceNameUpdatedPath = $null
     }
 
     if ([string]::IsNullOrEmpty($Path))
@@ -970,17 +972,15 @@ function Get-WindowsArchiveEntryPathValidationResult
         if ($script:reservedDeviceNames.Contains($trimmedSegment))
         {
             $updatedSegment = '_' + $trimmedSegment
-            $result.IsPathModified = $true
+            $result.ContainsReservedDeviceName = $true
         }
 
         $updatedSegments.Add($updatedSegment)
     }
 
-    if ($result.IsPathModified)
+    if ($result.ContainsReservedDeviceName)
     {
-        $result.UpdatedPath = [string]::Join([System.IO.Path]::DirectorySeparatorChar, $updatedSegments)
-        $BadArchiveEntryMessage = ($LocalizedData.ReservedDeviceNameInArchiveEntry -f $Path, $result.UpdatedPath)
-        Write-Warning $BadArchiveEntryMessage
+        $result.ReservedDeviceNameUpdatedPath = [string]::Join([System.IO.Path]::DirectorySeparatorChar, $updatedSegments)
     }
 
     return $result
@@ -1042,9 +1042,6 @@ function ExpandArchiveHelper
             return
         }
 
-        $currentEntryCount = 0
-        $progressBarStatus = ($LocalizedData.ExpandProgressBarText -f $archiveFile)
-
         # Ensures that the last character on the extraction path is the directory separator char.
         # Without this, a bad zip file could try to traverse outside of the expected extraction path.
         # At this point $expandedDir is a fully qualified path without any relative segments.
@@ -1052,6 +1049,13 @@ function ExpandArchiveHelper
         {
 	        $expandedDir += [System.IO.Path]::DirectorySeparatorChar
         }
+
+        # Evaluate all entries (and write any errors), extraction will occur at the end if no errors are present.
+        $hasTerminatingError = $false
+        $overwriteFiles = $force
+
+        $evaluatingArchiveEntriesMessage = ($LocalizedData.EvaluatingArchiveEntries)
+        Write-Verbose $evaluatingArchiveEntriesMessage
 
         # The archive entries can either be empty directories or files.
         foreach($currentArchiveEntry in $zipArchive.Entries)
@@ -1061,20 +1065,26 @@ function ExpandArchiveHelper
 
             if ($isWindowsOS)
             {
-                # Validate and sanitize the raw entry name before any path resolution.
+                # Validate the raw entry name before any path resolution.
                 $pathValidationResult = Get-WindowsArchiveEntryPathValidationResult -Path $entryPath
 
-                # Skip invalid paths with Win32 device path prefixes (\\.\ \\?\ //. //?)
-                # or segments containing ':'.
                 if ($pathValidationResult.ContainsInvalidDevicePathPrefix)
                 {
-                    # if contains device path prefix: skip
-                    $BadArchiveEntryMessage = ($LocalizedData.BadArchiveEntry -f $entryPath)
-                    Write-Error $BadArchiveEntryMessage
+                    # Write error for invalid paths with Win32 device path prefixes (\\.\ \\?\ //. //?) or segments containing ':'
+                    $ReservedDevicePathArchiveEntryMessage = ($LocalizedData.BadArchiveEntry -f $entryPath)
+                    Write-Error $ReservedDevicePathArchiveEntryMessage
+                    $hasTerminatingError = $true
                     continue
                 }
 
-                $entryPath = $pathValidationResult.UpdatedPath
+                if ($pathValidationResult.ContainsReservedDeviceName)
+                {
+                    # Write error for invalid paths with Windows reserved device names.
+                    $ReservedDeviceNameArchiveEntryMessage = ($LocalizedData.ReservedDeviceNameInArchiveEntry -f $entryPath, $pathValidationResult.ReservedDeviceNameUpdatedPath)
+                    Write-Error $ReservedDeviceNameArchiveEntryMessage
+                    $hasTerminatingError = $true
+                    continue
+                }
             }
 
             # Windows filesystem provider will internally convert from `/` to `\`
@@ -1091,113 +1101,41 @@ function ExpandArchiveHelper
                 $BadArchiveEntryMessage = ($LocalizedData.BadArchiveEntry -f $entryPath)
                 # notify user of bad archive entry
                 Write-Error $BadArchiveEntryMessage
-                # move on to the next entry in the archive
+                $hasTerminatingError = $true
                 continue
             }
 
+  
             $extension = [system.IO.Path]::GetExtension($currentArchiveEntryPath)
 
-            # The current archive entry is an empty directory
-            # The FullName of the Archive Entry representing a directory would end with a trailing directory separator.
-            if($extension -eq [string]::Empty -and
-            $currentArchiveEntryPath.EndsWith([System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase))
-            {
-                $pathExists = Test-Path -LiteralPath $currentArchiveEntryPath
-
-                # The current archive entry expects an empty directory.
-                # Check if the existing directory is empty. If it's not empty
-                # then it means that user has added this directory by other means.
-                if($pathExists -eq $false)
-                {
-                    New-Item $currentArchiveEntryPath -Type Directory -Confirm:$isConfirm | Out-Null
-
-                    if(Test-Path -LiteralPath $currentArchiveEntryPath -PathType Container)
-                    {
-                        $addEmptyDirectorytoExpandedPathMessage = ($LocalizedData.AddItemtoArchiveFile -f $currentArchiveEntryPath)
-                        Write-Verbose $addEmptyDirectorytoExpandedPathMessage
-
-                        $expandedItems.Value += $currentArchiveEntryPath
-                    }
-                }
-            }
-            else
+            # To keep track of each expanded file or parent directory entry that will later be created when expanding the archive file, add each entry to the $expandedItems array.
+            if ($extension -ne [string]::Empty)
             {
                 try
                 {
                     $currentArchiveEntryFileInfo = [System.IO.FileInfo] $currentArchiveEntryPath
                     $parentDirExists = [System.IO.Directory]::Exists($currentArchiveEntryFileInfo.DirectoryName)
 
-                    # If the Parent directory of the current entry in the archive file does not exist, then create it.
-                    if($parentDirExists -eq $false)
+                    # If the Parent directory does not exist and is not already tracked, track it for -PassThru.
+                    if(($parentDirExists -eq $false) -and ($expandedItems.Value -notcontains $currentArchiveEntryFileInfo.DirectoryName))
                     {
-                        # note that if any ancestor of this directory doesn't exist, we don't recursively create each one as New-Item
-                        # takes care of this already, so only one DirectoryInfo is returned instead of one for each parent directory
-                        # that only contains directories
-                        New-Item $currentArchiveEntryFileInfo.DirectoryName -Type Directory -Confirm:$isConfirm | Out-Null
-
-                        if(!(Test-Path -LiteralPath $currentArchiveEntryFileInfo.DirectoryName -PathType Container))
-                        {
-                            # The directory referred by $currentArchiveEntryFileInfo.DirectoryName was not successfully created.
-                            # This could be because the user has specified -Confirm parameter when Expand-Archive was invoked
-                            # and authorization was not provided when confirmation was prompted. In such a scenario,
-                            # we skip the current file in the archive and continue with the remaining archive file contents.
-                            Continue
-                        }
-
                         $expandedItems.Value += $currentArchiveEntryFileInfo.DirectoryName
                     }
 
-                    $hasNonTerminatingError = $false
-
-                    # Check if the file in to which the current archive entry contents
-                    # would be expanded already exists.
+                    # Check if the file in to which the current archive entry contents would be expanded already exists.
                     if($currentArchiveEntryFileInfo.Exists)
                     {
-                        if($force)
+                        if ($overwriteFiles -eq $false)
                         {
-                            Remove-Item -LiteralPath $currentArchiveEntryFileInfo.FullName -Force -ErrorVariable ev -Verbose:$isVerbose -Confirm:$isConfirm
-                            if($ev -ne $null)
-                            {
-                                $hasNonTerminatingError = $true
-                            }
-
-                            if(Test-Path -LiteralPath $currentArchiveEntryFileInfo.FullName -PathType Leaf)
-                            {
-                                # The file referred by $currentArchiveEntryFileInfo.FullName was not successfully removed.
-                                # This could be because the user has specified -Confirm parameter when Expand-Archive was invoked
-                                # and authorization was not provided when confirmation was prompted. In such a scenario,
-                                # we skip the current file in the archive and continue with the remaining archive file contents.
-                                Continue
-                            }
-                        }
-                        else
-                        {
-                            # Write non-terminating error to the pipeline.
+                            # Write non-terminating error to the pipeline, if overwrite is false and the file already exists.
                             $errorMessage = ($LocalizedData.FileExistsError -f $currentArchiveEntryFileInfo.FullName, $archiveFile, $currentArchiveEntryFileInfo.FullName, $currentArchiveEntryFileInfo.FullName)
                             $errorRecord = CreateErrorRecordHelper "ExpandArchiveFileExists" $errorMessage ([System.Management.Automation.ErrorCategory]::InvalidOperation) $null $currentArchiveEntryFileInfo.FullName
                             Write-Error -ErrorRecord $errorRecord
-                            $hasNonTerminatingError = $true
+                            $hasTerminatingError = $true
                         }
                     }
 
-                    if(!$hasNonTerminatingError)
-                    {
-                        # The ExtractToFile() method doesn't handle whitespace correctly, strip whitespace which is consistent with how Explorer handles archives
-                        # There is an edge case where an archive contains files whose only difference is whitespace, but this is uncommon and likely not legitimate
-                        [string[]] $parts = foreach ($part in $currentArchiveEntryPath.Split([System.IO.Path]::DirectorySeparatorChar)) { $part.Trim() }
-                        $currentArchiveEntryPath = [string]::Join([System.IO.Path]::DirectorySeparatorChar, $parts)
-
-                        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($currentArchiveEntry, $currentArchiveEntryPath, $false)
-
-                        # Add the expanded file path to the $expandedItems array,
-                        # to keep track of all the expanded files created while expanding the archive file.
-                        # If user enters CTRL + C then at that point of time, all these expanded files
-                        # would be deleted as part of the clean up process.
-                        $expandedItems.Value += $currentArchiveEntryPath
-
-                        $addFiletoExpandedPathMessage = ($LocalizedData.CreateFileAtExpandedPath -f $currentArchiveEntryPath)
-                        Write-Verbose $addFiletoExpandedPathMessage
-                    }
+                    $expandedItems.Value += $currentArchiveEntryPath # for the file/leaf
                 }
                 finally
                 {
@@ -1212,17 +1150,21 @@ function ExpandArchiveHelper
                     }
                 }
             }
+        }
 
-            $currentEntryCount += 1
-            # $currentSegmentWeight is Set to 100 giving equal weightage to each file that is getting expanded.
-            # $previousSegmentWeight is set to 0 as there are no prior segments.
-            $previousSegmentWeight = 0
-            $currentSegmentWeight = 100
-            ProgressBarHelper "Expand-Archive" $progressBarStatus $previousSegmentWeight $currentSegmentWeight $zipArchive.Entries.Count  $currentEntryCount
+        $completedEvaluatingArchiveEntriesMessage = ($LocalizedData.CompletedEvaluatingArchiveEntries)
+        Write-Verbose $completedEvaluatingArchiveEntriesMessage
+
+        # Only attempt extraction if entries were found to have no errors when validating (i.e, no Windows reserved device names, Windows device paths, etc.)
+        if ($hasTerminatingError -eq $false)
+        {
+            Write-Progress -Activity "Expand-Archive" -Status ($LocalizedData.ExpandProgressBarBeforeExtractionText -f $archiveFile)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToDirectory($zipArchive, $expandedDir, $overwriteFiles)
         }
     }
     finally
     {
+        Write-Progress -Activity "Expand-Archive" -Status ($LocalizedData.ExpandProgressBarAfterExtractionText -f $archiveFile)
         If($null -ne $zipArchive)
         {
             $zipArchive.Dispose()

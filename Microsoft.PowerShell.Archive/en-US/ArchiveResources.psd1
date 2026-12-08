@@ -11,10 +11,12 @@ DuplicatePathFoundError=The input to {0} parameter contains a duplicate path '{1
 ArchiveFileIsEmpty=The archive file {0} is empty.
 CompressProgressBarText=The archive file '{0}' creation is in progress...
 ExpandProgressBarText=The archive file '{0}' expansion is in progress...
+ExpandProgressBarBeforeExtractionText=The archive file '{0}' entries were evaluated and expansion is in progress...
+ExpandProgressBarAfterExtractionText=The archive file '{0}' expansion attempt has finished...
 AppendArchiveFileExtensionMessage=The archive file path '{0}' supplied to the DestinationPath parameter does not include .zip extension. Hence .zip is appended to the supplied DestinationPath path and the archive file would be created at '{1}'.
 AddItemtoArchiveFile=Adding '{0}'.
 BadArchiveEntry=Can not process invalid archive entry '{0}'.
-ReservedDeviceNameInArchiveEntry=The archive entry '{0}' contains a Windows reserved device name as one of its segments which is not supported. The entry was renamed to '{1}'.
+ReservedDeviceNameInArchiveEntry=The archive entry '{0}' contains a Windows reserved device name as one of its segments which is not supported. Rename it to '{1}' and run the command again.
 CreateFileAtExpandedPath=Created '{0}'.
 InvalidArchiveFilePathError=The archive file path '{0}' specified as input to the {1} parameter is resolving to multiple file system paths. Provide a unique path to the {2} parameter where the archive file has to be created.
 InvalidExpandedDirPathError=The directory path '{0}' specified as input to the DestinationPath parameter is resolving to multiple file system paths. Provide a unique path to the Destination parameter where the archive file contents have to be expanded.
@@ -23,5 +25,8 @@ DeleteArchiveFile=The partially created archive file '{0}' is deleted as it is n
 InvalidDestinationPath=The destination path '{0}' does not contain a valid archive file name.
 PreparingToCompressVerboseMessage=Preparing to compress...
 PreparingToExpandVerboseMessage=Preparing to expand...
+FailedToExpandVerboseMessage=Failed to expand the archive file. If there was an error while extracting the archive, the archive will remain partially extracted at '{0}'.
+EvaluatingArchiveEntries=Evaluating the archive file entries for potential issues before expansion.
+CompletedEvaluatingArchiveEntries=Completed evaluating the archive file entries for potential issues before expansion.
 ###PSLOC
 '@
